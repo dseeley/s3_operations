@@ -9,7 +9,8 @@ Be very careful running this code!
 import argparse
 import boto3
 from botocore.config import Config
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections import Counter
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import time
 import sys
 
@@ -24,56 +25,12 @@ def format_bytes(size_bytes):
     else:
         return f"{size_bytes / (1024 * 1024 * 1024):.3f} GB"
 
-def clean_key(s3_client, bucket_name, key, dry_run=False):
-    """List all versions/delete markers for a key.
-    In dry-run mode: only count and report.
-    Otherwise: perform batch deletion.
-    """
-    versions_to_delete = []
-    try:
-        paginator = s3_client.get_paginator('list_object_versions')
-        pages = paginator.paginate(Bucket=bucket_name, Prefix=key)
-
-        for page in pages:
-            for version in page.get('Versions', []):
-                if version['Key'] == key:
-                    versions_to_delete.append({
-                        'Key': key,
-                        'VersionId': version['VersionId']
-                    })
-
-            for marker in page.get('DeleteMarkers', []):
-                if marker['Key'] == key:
-                    versions_to_delete.append({
-                        'Key': key,
-                        'VersionId': marker['VersionId']
-                    })
-
-        count = len(versions_to_delete)
-        if dry_run:
-            if count > 0:
-                print(f"Would purge: {key} ({count} versions/markers)")
-            return count
-        else:
-            if count == 0:
-                return 0
-
-            # Perform batched deletion
-            for i in range(0, count, BATCH_SIZE):
-                batch = versions_to_delete[i:i + BATCH_SIZE]
-                s3_client.delete_objects(
-                    Bucket=bucket_name,
-                    Delete={'Objects': batch, 'Quiet': True}
-                )
-                time.sleep(0.05)
-
-            print(f"✓ Fully purged: {key} ({count} versions/markers)")
-            return count
-
-    except Exception as e:
-        print(f"✗ Failed to process {key}: {e}")
-        time.sleep(3)
-        return 0
+def delete_batch(s3_client, bucket_name, versions):
+    response = s3_client.delete_objects(
+        Bucket=bucket_name,
+        Delete={'Objects': versions, 'Quiet': True}
+    )
+    return response.get('Errors', [])
 
 
 def main(args):
@@ -99,6 +56,7 @@ def main(args):
 
     # Phase 1: Discover keys + gather bucket statistics
     keys_to_clean = set()
+    versions_to_delete = []
     current_object_count = 0
     total_size_bytes = 0
     paginator = s3_client.get_paginator('list_object_versions')
@@ -108,6 +66,7 @@ def main(args):
     for page in paginator.paginate(Bucket=args.bucket):
         page_count += 1
 
+        # Identify marked keys before collecting this page's versions.
         for marker in page.get('DeleteMarkers', []):
             if marker.get('IsLatest', False):
                 keys_to_clean.add(marker['Key'])
@@ -116,6 +75,18 @@ def main(args):
             if version.get('IsLatest', False):
                 current_object_count += 1
                 total_size_bytes += version.get('Size', 0)
+            if version['Key'] in keys_to_clean:
+                versions_to_delete.append({
+                    'Key': version['Key'],
+                    'VersionId': version['VersionId']
+                })
+
+        for marker in page.get('DeleteMarkers', []):
+            if marker['Key'] in keys_to_clean:
+                versions_to_delete.append({
+                    'Key': marker['Key'],
+                    'VersionId': marker['VersionId']
+                })
 
         if page_count % 50 == 0:
             print(f"  Scanned {page_count:,} pages | Found {len(keys_to_clean):,} keys to clean...")
@@ -127,35 +98,15 @@ def main(args):
         print("No objects with delete markers found.")
         return
 
-    # Phase 2: Process each key
+    # Phase 2: Preview or batch-delete collected versions
     print(f"Phase 2/2 - {'Simulating' if args.dry_run else 'Purging'} objects...")
-    total_versions = 0
-    completed = 0
+    total_versions = len(versions_to_delete)
     start_time = time.time()
 
-    with ThreadPoolExecutor(max_workers=args.max_workers) as executor:
-        future_to_key = {
-            executor.submit(clean_key, s3_client, args.bucket, key, args.dry_run): key
-            for key in keys_to_clean
-        }
-
-        for future in as_completed(future_to_key):
-            key = future_to_key[future]
-            try:
-                version_count = future.result()
-                total_versions += version_count
-                completed += 1
-            except Exception as exc:
-                print(f"Unexpected error processing {key}: {exc}")
-                completed += 1
-
-            if completed % 25 == 0 or completed == len(keys_to_clean):
-                elapsed = time.time() - start_time
-                rate = completed / elapsed if elapsed > 0 else 0
-                print(f"Progress: {completed:,}/{len(keys_to_clean):,} keys "
-                      f"({rate:.1f} keys/sec) | Total versions found: {total_versions:,}")
-
     if args.dry_run:
+        for key, count in sorted(Counter(item['Key'] for item in versions_to_delete).items()):
+            print(f"Would purge: {key} ({count} versions/markers)")
+
         print("\n" + "="*60)
         print("DRY-RUN SUMMARY")
         print("="*60)
@@ -164,7 +115,62 @@ def main(args):
         print(f"Bucket contains {current_object_count:,} current objects using {format_bytes(total_size_bytes)}")
         print("No changes were made to the bucket.")
     else:
-        print("\n✓ Live purge completed successfully!")
+        batches = (
+            versions_to_delete[index:index + BATCH_SIZE]
+            for index in range(0, total_versions, BATCH_SIZE)
+        )
+        total_batches = (total_versions + BATCH_SIZE - 1) // BATCH_SIZE
+        pending = {}
+        completed_batches = 0
+        deleted_versions = 0
+        failed_versions = 0
+
+        with ThreadPoolExecutor(max_workers=args.max_workers) as executor:
+            batch_iterator = iter(batches)
+
+            def submit_next_batch():
+                try:
+                    batch = next(batch_iterator)
+                except StopIteration:
+                    return False
+                future = executor.submit(delete_batch, s3_client, args.bucket, batch)
+                pending[future] = batch
+                return True
+
+            for _ in range(min(args.max_workers, total_batches)):
+                submit_next_batch()
+
+            while pending:
+                completed, _ = wait(pending, return_when=FIRST_COMPLETED)
+                for future in completed:
+                    batch = pending.pop(future)
+                    try:
+                        errors = future.result()
+                        failed_versions += len(errors)
+                        deleted_versions += len(batch) - len(errors)
+                        for error in errors:
+                            print(
+                                f"Delete failed for {error.get('Key')} "
+                                f"(version {error.get('VersionId')}): "
+                                f"{error.get('Code')}: {error.get('Message')}"
+                            )
+                    except Exception as exc:
+                        failed_versions += len(batch)
+                        print(f"Delete request failed for {len(batch)} versions/markers: {exc}")
+
+                    completed_batches += 1
+                    elapsed = time.time() - start_time
+                    rate = completed_batches / elapsed if elapsed > 0 else 0
+                    print(f"Progress: {completed_batches:,}/{total_batches:,} batches "
+                          f"({rate:.1f} batches/sec) | Deleted: {deleted_versions:,} "
+                          f"| Failed: {failed_versions:,}")
+                    submit_next_batch()
+
+        if failed_versions:
+            print(f"\nLive purge completed with errors: {deleted_versions:,} deleted; "
+                  f"{failed_versions:,} failed.")
+        else:
+            print("\n✓ Live purge completed successfully!")
         print(f"Bucket contained {current_object_count:,} current objects using {format_bytes(total_size_bytes)}")
 
     print(f"Total time: {time.time() - start_time:.1f} seconds")

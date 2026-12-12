@@ -10,13 +10,13 @@ restore_from_glacier.py --aws_access_key_id AWS_ACCESS_KEY_ID
 ```
 
 ## s3_full_delete.py
-Delete all versions of S3 objects in a bucket that are marked for deletion.
+Delete all versions of S3 objects whose latest entry is a delete marker. Versions are discovered in one bucket scan and deleted in batches of up to 1,000, with concurrent requests controlled by `--max-workers`. Use `--dry-run` to preview the objects and version counts without deleting anything.
 ```
-restore_from_glacier.py --aws_access_key_id AWS_ACCESS_KEY_ID
-                        --aws_secret_access_key AWS_SECRET_ACCESS_KEY
-                        --bucket BUCKET
-                        --dry_run
-                        --max-workers
+s3_full_delete.py --aws_access_key_id AWS_ACCESS_KEY_ID
+                  --aws_secret_access_key AWS_SECRET_ACCESS_KEY
+                  --bucket BUCKET
+                  [--dry-run]
+                  [--max-workers 20]
 ```
 
 ## s3_undelete.py
